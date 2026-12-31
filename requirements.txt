@@ -1,0 +1,5 @@
+opencv-python<5
+numpy
+requests
+cryptography
+av

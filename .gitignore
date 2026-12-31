@@ -1,0 +1,9 @@
+# Private: camera password, bot token, pictures and logs
+door_data/
+
+venv/
+.venv/
+__pycache__/
+.pytest_cache/
+.DS_Store
+*.zip
