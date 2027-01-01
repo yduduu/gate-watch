@@ -86,6 +86,9 @@ def run_day(monkeypatch, tmp_path, start, plan, **settings):
             end = start
             for state, minutes in plan:
                 end += timedelta(minutes=minutes)
+                if clock[0] < end and state == "sleep":
+                    clock[0] = end          # nothing runs while the computer sleeps
+                    return None
                 if clock[0] < end:
                     return None if state is None else np.full((1, 1, 3), state, np.uint8)
             raise KeyboardInterrupt
@@ -127,8 +130,37 @@ def test_night_opening_alerts_at_once(monkeypatch, tmp_path):
 
 
 def test_offline_camera(monkeypatch, tmp_path):
-    sent = run_day(monkeypatch, tmp_path, NOON, [(0, 1), (None, 3), (0, 1)])
+    sent = run_day(monkeypatch, tmp_path, NOON, [(0, 1), (None, 5), (0, 2)])
     assert sent == ["Door camera offline", "Door camera back online"]
+
+
+def test_short_video_drops_are_silent(monkeypatch, tmp_path):
+    assert run_day(monkeypatch, tmp_path, NOON, [(0, 2), (None, 2)] * 10) == []
+
+
+def test_unsteady_video_sends_one_offline_message(monkeypatch, tmp_path):
+    plan = [(0, 1), (None, 5)] + [(0, .5), (None, 4)] * 10
+    assert run_day(monkeypatch, tmp_path, NOON, plan) == ["Door camera offline"]
+
+
+def test_sleeping_computer_waking_briefly_is_silent(monkeypatch, tmp_path):
+    plan = [(0, 1)] + [("sleep", 15), (None, .1), (0, .4)] * 10
+    assert run_day(monkeypatch, tmp_path, NOON, plan) == []
+
+
+def test_sleep_is_reported_once_after_waking(monkeypatch, tmp_path):
+    plan = [(0, 1)] + [("sleep", 15), (None, .1), (0, .4)] * 3 + [("sleep", 15), (0, 3)] * 2
+    assert run_day(monkeypatch, tmp_path, NOON, plan) == ["This computer was asleep"]
+
+
+def test_gate_closed_while_asleep_gives_no_false_reminder(monkeypatch, tmp_path):
+    sent = run_day(monkeypatch, tmp_path, NOON, [(0, 1), (1, 1), ("sleep", 60), (None, .1), (0, .5)])
+    assert sent == []
+
+
+def test_gate_still_open_after_sleep_alerts(monkeypatch, tmp_path):
+    sent = run_day(monkeypatch, tmp_path, NOON, [(0, 1), (1, 1), ("sleep", 60), (1, .5)])
+    assert sent == ["Door left OPEN"]
 
 
 needs_ffmpeg = pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg is not installed")

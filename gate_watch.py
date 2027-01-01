@@ -54,7 +54,10 @@ SIZE = 96              # the door picture is shrunk to SIZE x SIZE before compar
 MIN_MATCH = 0.55       # below this, the view looks like nothing it was taught
 CHECK_EVERY = 0.5      # seconds between checks
 CONFIRM = 4            # same answer this many times in a row before it counts
-OFFLINE_AFTER = 60     # seconds without video before an "offline" alert
+OFFLINE_AFTER = 180    # seconds without video before an "offline" alert
+ONLINE_FOR = 60        # seconds of steady video before a "back online" message
+SLEEP_GAP = 30         # a longer pause between checks means the computer was asleep
+SLEEP_NOTE_EVERY = 3600  # at most one "computer was asleep" message in this many seconds
 UNCLEAR_AFTER = 600    # seconds of not recognising the door before an alert
 REPEAT_OPEN = 1800     # seconds between repeated "still open" alerts
 DAILY_HOUR = 9         # hour of the daily "still working" message (24-hour clock)
@@ -841,8 +844,11 @@ def cmd_watch(args):
 
 def watch_loop(args, cfg, judge, cam):
     door, size = Tracker(), Tracker()
-    last_ok = last_clear = time.time()
+    last_ok = last_clear = last_check = time.time()
     offline = unclear = False
+    video_since = None                      # start of the current steady video
+    slept_from = woke_at = None             # the sleep that still has to be reported
+    last_sleep_note = float("-inf")
     next_reminder = opened_at = None
     alerted = False                         # has the family been told it is open?
     now_dt = datetime.now()
@@ -865,6 +871,23 @@ def watch_loop(args, cfg, judge, cam):
             print(f"{clock}  {title}")
             notify(cfg, title, message, urgent)
 
+        # After sleep the video needs a moment to return. That is not a camera fault.
+        # A sleeping computer also wakes for a few seconds now and then: stay quiet then.
+        if now - last_check > SLEEP_GAP:
+            slept_from, woke_at = slept_from or last_check, now
+            last_ok = last_clear = now
+            video_since = None
+            if next_reminder:               # look at the gate again before reminding
+                next_reminder = max(next_reminder, now + 15)
+        last_check = now
+        if woke_at and now - woke_at >= ONLINE_FOR:
+            if now - last_sleep_note >= SLEEP_NOTE_EVERY:
+                last_sleep_note = now
+                tell("This computer was asleep",
+                     f"The door was NOT being watched for about {length(woke_at - slept_from)}. "
+                     "Keep the lid open and the charger in.", True)
+            slept_from = woke_at = None
+
         if now_dt.hour >= DAILY_HOUR and daily_done != now_dt.date():
             daily_done = now_dt.date()
             tell("Door watcher is running", "Camera is OFFLINE." if offline
@@ -872,12 +895,14 @@ def watch_loop(args, cfg, judge, cam):
 
         frame = cam.latest()
         if frame is None:
+            video_since = None
             if not offline and now - last_ok > OFFLINE_AFTER:
                 offline = True
                 tell("Door camera offline", "The door is NOT being watched right now.", True)
             continue
         last_ok = now
-        if offline:
+        video_since = video_since or now
+        if offline and now - video_since >= ONLINE_FOR:
             offline, last_clear = False, now
             tell("Door camera back online", "Watching the door again.")
         if [frame.shape[1], frame.shape[0]] != cfg["frame"]:
