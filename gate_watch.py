@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""gate_watch.py - tells you whether a gate or door is CLOSED, OPEN A LITTLE or OPEN WIDE,
+"""gate_watch.py - tells you whether a gate or door is CLOSED, OPEN A LITTLE, OPEN WIDE or OPEN FULLY,
 using a V380 Pro camera.
 
 Commands (run them in this order the first time):
@@ -61,7 +61,7 @@ SLEEP_NOTE_EVERY = 3600  # at most one "computer was asleep" message in this man
 UNCLEAR_AFTER = 600    # seconds of not recognising the door before an alert
 REPEAT_OPEN = 1800     # seconds between repeated "still open" alerts
 DAILY_HOUR = 9         # hour of the daily "still working" message (24-hour clock)
-KINDS = ("closed", "little", "wide")
+KINDS = ("closed", "little", "wide", "full")
 
 
 # ---------- settings ----------
@@ -393,8 +393,9 @@ def describe(frame, roi):
 class Judge:
     def __init__(self, s):
         self.closed = np.array(s["closed"])
-        self.little, self.wide = np.array(s["little"]), np.array(s["wide"])
-        self.opened = np.concatenate([self.little, self.wide])
+        self.sizes = {name: np.array(s[k]) for k, name in
+                      (("little", "A LITTLE"), ("wide", "WIDE"), ("full", "FULLY"))}
+        self.opened = np.concatenate(list(self.sizes.values()))
         # How alike the taught open and closed pictures are (1.0 = identical).
         self.alike = float((self.closed @ self.opened.T).max())
         self.margin = max(0.02, 0.25 * (1 - self.alike))
@@ -407,7 +408,7 @@ class Judge:
 
     def size(self, d):
         """Only meaningful once judge() has said OPEN."""
-        return "A LITTLE" if (self.little @ d).max() > (self.wide @ d).max() else "WIDE"
+        return max(self.sizes, key=lambda name: (self.sizes[name] @ d).max())
 
 
 class Tracker:
@@ -434,7 +435,14 @@ def load_samples():
     if not SAMPLES.exists():
         return {k: [] for k in KINDS}
     with np.load(SAMPLES, allow_pickle=False) as z:
-        return {k: list(z[k]) if k in z else [] for k in KINDS}
+        s = {k: list(z[k]) if k in z else [] for k in KINDS}
+    if not s["full"] and s["wide"] and len(s["wide"]) % 10 == 0:
+        # Older lessons called both open positions "wide": 5 of halfway, then 5 of fully.
+        both, s["wide"] = s["wide"], []
+        for i in range(0, len(both), 10):
+            s["wide"] += both[i:i + 5]
+            s["full"] += both[i + 5:i + 10]
+    return s
 
 
 def save_samples(s):
@@ -624,7 +632,7 @@ def cmd_connect(args):
 POSITIONS = [("closed", "CLOSE it fully"),
              ("little", "Open it A LITTLE, the way people leave it to walk past"),
              ("wide", "Open it MORE THAN HALFWAY"),
-             ("wide", "Open it FULLY")]
+             ("full", "Open it FULLY")]
 
 
 def teach_positions(cam, roi, s):

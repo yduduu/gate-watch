@@ -36,7 +36,7 @@ def look(opening, light=1.0):
 @pytest.fixture(scope="module")
 def judge():
     return g.Judge({"closed": [look(0)] * 3, "little": [look(.2)] * 3,
-                    "wide": [look(.6), look(1)]})
+                    "wide": [look(.6)], "full": [look(1)]})
 
 
 @pytest.mark.parametrize("light", [0.5, 1.0, 1.2])
@@ -47,7 +47,17 @@ def test_position_in_different_light(judge, opening, expected, light):
 
 def test_size(judge):
     assert judge.size(look(.2)) == "A LITTLE"
-    assert judge.size(look(1)) == "WIDE"
+    assert judge.size(look(.6)) == "WIDE"
+    assert judge.size(look(1)) == "FULLY"
+
+
+def test_older_lessons_are_split_into_wide_and_full(monkeypatch, tmp_path):
+    monkeypatch.setattr(g, "SAMPLES", tmp_path / "samples.npz")
+    wide, full = look(.6), look(1)
+    np.savez(g.SAMPLES, closed=[look(0)] * 10, little=[look(.2)] * 10,
+             wide=([wide] * 5 + [full] * 5) * 2)
+    s = g.load_samples()
+    assert np.allclose(s["wide"], [wide] * 10) and np.allclose(s["full"], [full] * 10)
 
 
 def test_state_needs_repeated_agreement():

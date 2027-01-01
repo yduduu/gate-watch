@@ -2,13 +2,13 @@
 
 I made this small project to help my family. Our gate sometimes gets left open, and the camera's app could only tell us that *something moved*. My parents needed a simpler answer: **is the gate still open?**
 
-Gate Watch uses the V380 Pro camera we already had. It works out whether the gate is **closed**, **open a little** or **open wide**, and messages our family Telegram group when it has been left open.
+Gate Watch uses the V380 Pro camera we already had. It works out whether the gate is **closed**, **open a little**, **open wide** or **fully open**, and messages our family Telegram group when it has been left open.
 
 I built it with an AI assistant (Claude). [How I worked with AI](docs/AI-WORKFLOW.md) explains what I did, what the AI did, and where I had to correct its direction.
 
 ## What it does
 
-- Recognises three gate positions from a few examples you teach it
+- Recognises four gate positions from a few examples you teach it
 - Stays silent for quick openings and alerts only after a set number of minutes
 - Can alert immediately during chosen night hours
 - Says when the gate is closed again and how long it was open
