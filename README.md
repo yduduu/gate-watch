@@ -4,7 +4,7 @@ I made this small project to help my family. Our gate sometimes gets left open, 
 
 Gate Watch uses the V380 Pro camera we already had. It works out whether the gate is **closed**, **open a little**, **open wide** or **fully open**, and messages our family Telegram group when it has been left open.
 
-I built it with an AI assistant (Claude). [How I worked with AI](docs/AI-WORKFLOW.md) explains what I did, what the AI did, and where I had to correct its direction.
+I built it with an AI assistant (Claude). [How I worked with AI](docs/AI-WORKFLOW.md) lists [the ideas that came from me](docs/AI-WORKFLOW.md#ideas-that-came-from-me), what the AI did, and where I had to correct its direction.
 
 ![Peewee guarding the gate in the Mac app](docs/images/mac-app.png)
 

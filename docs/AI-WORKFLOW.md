@@ -12,6 +12,27 @@ This was a small project to help my family, not a commercial product. It went fr
 | Rejected answers that didn't meet the need | Built simulated cameras and automated tests |
 | Decided when alerts should and shouldn't be sent | Pointed out trade-offs and security risks |
 
+## Ideas that came from me
+
+Claude wrote the code and often offered options. These ideas started with me, usually because I knew my family, our gate or our dog.
+
+| My idea | What it became |
+|---|---|
+| Look for another way when the AI said to buy a sensor | Reading the camera we already owned |
+| "Open a little so people can walk in" is different from open | Separate gate positions instead of just open or closed |
+| Stay quiet unless the gate has been open for a few minutes | The alert delay |
+| Ask how I would know, from another city, that it had stopped | The status check and the stop warning |
+| Less manual testing and teaching | The program learns new lighting by itself |
+| Turn the script into an app people would enjoy opening | The Mac app |
+| Make our poodle, Peewee, the guard | Her mood shows the state of the gate |
+| Match the scene to a real gate and how it slides, and add her real toys | The animated scene, with toys that react |
+| Put the camera app's useful functions in the same window | Live view, photo and recording |
+| A web page with a Home Screen shortcut, so it feels like an app | The phone page for my parents |
+| Notice a person, not only an open gate | A night check for someone inside the yard (still being tested) |
+| Someone could come in another way, so look at the whole picture | That check uses both camera lenses, not just the gate area |
+
+Some important parts were not my ideas. The camera protocol came from two open-source projects. Claude suggested the night-hours option, the gate photo on alerts, the buttons under them and the bedtime check, and I chose to add them.
+
 ## Decisions that changed the project
 
 ### 1. "It can't be done" was not the final answer
