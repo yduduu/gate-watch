@@ -75,9 +75,11 @@ def test_night_hours_cross_midnight(clock, expected):
     assert g.is_night(st, datetime.strptime(clock, "%H:%M")) is expected
 
 
-def run_day(monkeypatch, tmp_path, start, plan, **settings):
+def run_day(monkeypatch, tmp_path, start, plan, press=None, **settings):
     """Play a plan of (state, minutes) through the real watch loop on a fake clock."""
-    clock, sent = [start], []
+    clock, sent, pressed = [start], [], []
+    g.PRESSED.clear()
+    monkeypatch.setattr(g, "telegram_call", lambda *a, **k: {"ok": True})
 
     class Time:
         time = staticmethod(lambda: clock[0].timestamp())
@@ -93,6 +95,12 @@ def run_day(monkeypatch, tmp_path, start, plan, **settings):
 
     class Camera:
         def latest(self):
+            # press = (button, minute): the family presses it under the current alert
+            if press and not pressed and clock[0] >= start + timedelta(minutes=press[1]):
+                pressed.append(1)
+                g.answer_button({"tg_chat": 7}, {
+                    "id": "1", "data": f"{press[0]}:{int(g.STATUS['since'])}",
+                    "message": {"chat": {"id": 7}, "message_id": 5}})
             end = start
             for state, minutes in plan:
                 end += timedelta(minutes=minutes)
@@ -114,10 +122,10 @@ def run_day(monkeypatch, tmp_path, start, plan, **settings):
     monkeypatch.setattr(g, "datetime", Clock)
     monkeypatch.setattr(g, "LOG", tmp_path / "log.csv")
     monkeypatch.setattr(g, "describe", lambda frame, roi: int(frame[0, 0, 0]))
-    monkeypatch.setattr(g, "notify", lambda c, title, m, urgent=False: sent.append(title))
+    monkeypatch.setattr(g, "notify", lambda c, title, m, urgent=False, photo=None, opening=None: sent.append(title))
     args = argparse.Namespace(st={**g.DEFAULTS, **settings}, debug=False)
     with pytest.raises(KeyboardInterrupt):
-        g.watch_loop(args, {"frame": [1, 1], "roi": 0}, FakeJudge(), Camera())
+        g.watch_loop(args, {"frame": [1, 1], "roi": [0, 0, 1, 1]}, FakeJudge(), Camera())
     return sent[1:]                            # skip the "watching started" message
 
 
@@ -171,6 +179,74 @@ def test_gate_closed_while_asleep_gives_no_false_reminder(monkeypatch, tmp_path)
 def test_gate_still_open_after_sleep_alerts(monkeypatch, tmp_path):
     sent = run_day(monkeypatch, tmp_path, NOON, [(0, 1), (1, 1), ("sleep", 60), (1, .5)])
     assert sent == ["Door left OPEN"]
+
+
+def test_im_closing_it_checks_again_soon(monkeypatch, tmp_path):
+    plan = [(0, 1), (1, 12), (0, 1)]           # alert at minute 6, pressed at 7, again at 12
+    assert run_day(monkeypatch, tmp_path, NOON, plan, press=("ok", 7)) == [
+        "Door left OPEN", "Door is still OPEN", "Door is CLOSED now"]
+    assert run_day(monkeypatch, tmp_path, NOON, plan) == ["Door left OPEN", "Door is CLOSED now"]
+
+
+def test_open_on_purpose_is_quiet_for_two_hours(monkeypatch, tmp_path):
+    sent = run_day(monkeypatch, tmp_path, NOON, [(0, 1), (1, 115), (0, 1)], press=("120", 7))
+    assert sent == ["Door left OPEN", "Door is CLOSED now"]
+    sent = run_day(monkeypatch, tmp_path, NOON, [(0, 1), (1, 130), (0, 1)], press=("120", 7))
+    assert sent == ["Door left OPEN", "Door is still OPEN", "Door is CLOSED now"]
+
+
+def test_button_does_not_silence_the_next_opening(monkeypatch, tmp_path):
+    sent = run_day(monkeypatch, tmp_path, NOON, [(0, 1), (1, 8), (0, 1), (1, 6)], press=("120", 7))
+    assert sent == ["Door left OPEN", "Door is CLOSED now", "Door left OPEN"]
+
+
+def test_old_button_and_other_group_are_ignored(monkeypatch):
+    calls = []
+    monkeypatch.setattr(g, "telegram_call", lambda c, method, **k: calls.append(method))
+    monkeypatch.setitem(g.STATUS, "since", 2000.0)
+    g.PRESSED.clear()
+    press = {"id": "1", "data": "120:1000", "message": {"chat": {"id": 7}, "message_id": 5}}
+    g.answer_button({"tg_chat": 7}, press)
+    assert not g.PRESSED and "sendMessage" not in calls
+    calls.clear()
+    g.answer_button({"tg_chat": 8}, {**press, "data": "120:2000"})
+    assert not g.PRESSED and not calls
+
+
+EVENING = datetime(2027, 1, 1, 22, 10)
+
+
+@pytest.mark.parametrize("plan,expected", [
+    ([(0, 60)], ["Bedtime check"]),
+    ([(0, 3), (1, 10)], ["Bedtime check: gate is still OPEN"]),
+    ([(0, 3), (1, 10), (0, 1)], ["Bedtime check: gate is still OPEN", "Door is CLOSED now"]),
+    ([(0, 3), (None, 20)], ["Door camera offline", "Bedtime check"]),
+])
+def test_bedtime_check(monkeypatch, tmp_path, plan, expected):
+    sent = run_day(monkeypatch, tmp_path, EVENING, plan, bedtime="22:15", alert_after_minutes=30)
+    assert sent == expected
+
+
+def test_bedtime_check_once_a_day_and_not_after_a_late_start(monkeypatch, tmp_path):
+    sent = run_day(monkeypatch, tmp_path, EVENING, [(0, 60 * 24 + 30)], bedtime="22:15")
+    assert sent == ["Bedtime check", "Door watcher is running", "Bedtime check"]
+    late = datetime(2027, 1, 1, 22, 20)
+    assert run_day(monkeypatch, tmp_path, late, [(0, 60)], bedtime="22:15") == []
+
+
+def test_photo_shows_only_the_gate_area():
+    frame = np.zeros((2160, 1920, 3), np.uint8)
+    jpg = g.gate_photo(frame, [500, 1200, 640, 260])
+    h, w = cv2.imdecode(np.frombuffer(jpg, np.uint8), 1).shape[:2]
+    assert w < 1920 / 2 and h < 2160 / 4
+
+
+def test_text_still_goes_out_when_the_photo_fails(monkeypatch):
+    sent = []
+    monkeypatch.setattr(g, "send_photo", lambda *a: {"ok": False})
+    monkeypatch.setattr(g, "telegram_call", lambda c, m, **k: sent.append((m, k)) or {"ok": True})
+    assert g.send_telegram({"tg_chat": 7}, "Door left OPEN", "x", True, b"jpg", 99) is None
+    assert sent[0][0] == "sendMessage" and len(sent[0][1]["reply_markup"]["inline_keyboard"]) == 3
 
 
 needs_ffmpeg = pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg is not installed")

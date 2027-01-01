@@ -11,6 +11,9 @@ I built it with an AI assistant (Claude). [How I worked with AI](docs/AI-WORKFLO
 - Recognises four gate positions from a few examples you teach it
 - Stays silent for quick openings and alerts only after a set number of minutes
 - Can alert immediately during chosen night hours
+- Adds a picture of the gate to each "open" alert
+- Has buttons for "I'm closing it", "remind me in 30 minutes" and "open on purpose, 2 hours"
+- Can send one bedtime message saying whether the gate is closed
 - Says when the gate is closed again and how long it was open
 - Warns if the camera goes offline or the view is unclear
 - Sends a daily "still running" message and answers `/status` in the Telegram group
@@ -80,7 +83,7 @@ pip install -r requirements.txt
 python gate_watch.py connect     # log in to the camera
 python gate_watch.py setup       # draw a box around the gate and teach it
 python gate_watch.py telegram    # connect a Telegram group
-python gate_watch.py settings    # choose the alert delay and night hours
+python gate_watch.py settings    # choose the alert delay, night hours and bedtime check
 python gate_watch.py stopalert   # optional: be told if the program stops
 python gate_watch.py watch       # start watching
 ```
@@ -91,7 +94,7 @@ If `admin` is rejected as the username, check the device username in the V380 Pr
 
 ## Security and privacy
 
-- Video stays on the local network. Alerts contain text only, never pictures.
+- Video stays on the local network. An "open" alert sends one cropped picture of the gate area to the family's Telegram group, so that picture passes through Telegram's servers. The ntfy backup gets text only.
 - The camera password and bot token are stored in `door_data/config.json`. On macOS and Linux only your user account can read it. On Windows, protect the PC account itself.
 - They are **not encrypted at rest**, so anyone with access to that account can read them.
 - `door_data/` is in `.gitignore`. Never commit it.

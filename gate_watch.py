@@ -15,7 +15,7 @@ Later, to improve accuracy (for example at night):
   python gate_watch.py teach wide
 
 The program talks only to the camera on your own Wi-Fi (port 8800) and to the
-alert service. To try it with the Mac's own webcam instead:
+alert service. An "open" alert on Telegram includes one picture of the gate. To try it with the Mac's own webcam instead:
   python gate_watch.py connect --source 0
 """
 import argparse
@@ -60,6 +60,8 @@ SLEEP_GAP = 30         # a longer pause between checks means the computer was as
 SLEEP_NOTE_EVERY = 3600  # at most one "computer was asleep" message in this many seconds
 UNCLEAR_AFTER = 600    # seconds of not recognising the door before an alert
 REPEAT_OPEN = 1800     # seconds between repeated "still open" alerts
+CLOSING_WAIT = 300     # "I'm closing it": look again after this many seconds
+BEDTIME_WINDOW = 30    # minutes after bedtime in which the bedtime message may be sent
 DAILY_HOUR = 9         # hour of the daily "still working" message (24-hour clock)
 KINDS = ("closed", "little", "wide", "full")
 
@@ -282,7 +284,7 @@ class V380Capture:
 
 
 # ---------- alert timing ----------
-DEFAULTS = {"alert_after_minutes": 5, "night_from": "", "night_to": ""}
+DEFAULTS = {"alert_after_minutes": 5, "night_from": "", "night_to": "", "bedtime": ""}
 
 
 def load_settings():
@@ -299,6 +301,12 @@ def is_night(st, when):
         return False
     now = when.strftime("%H:%M")
     return a <= now < b if a < b else now >= a or now < b
+
+
+def minutes_past(clock, when):
+    """Minutes since this time of day last came round, also across midnight."""
+    h, m = map(int, clock.split(":"))
+    return (when.hour * 60 + when.minute - h * 60 - m) % 1440
 
 
 def length(seconds):
@@ -461,18 +469,44 @@ def telegram_call(cfg, method, **data):
         return {"ok": False, "description": type(e).__name__}
 
 
-def send_telegram(cfg, title, message, urgent):
+def send_photo(cfg, photo, text, keys):
+    base = cfg.get("tg_api", "https://api.telegram.org")
+    data = {"chat_id": cfg["tg_chat"], "caption": text}
+    if keys:
+        data["reply_markup"] = json.dumps(keys)
+    try:
+        return requests.post(f"{base}/bot{cfg['tg_token']}/sendPhoto", data=data, timeout=20,
+                             files={"photo": ("gate.jpg", photo, "image/jpeg")}).json()
+    except (requests.RequestException, ValueError) as e:
+        return {"ok": False, "description": type(e).__name__}
+
+
+BUTTONS = {"ok": "👍 OK, I'm closing it", "30": "⏰ Remind me in 30 minutes",
+           "120": "🔕 Open on purpose, 2 hours"}
+
+
+def buttons(opening):
+    """Buttons under an alert. They only work for the opening they were sent for."""
+    return {"inline_keyboard": [[{"text": text, "callback_data": f"{key}:{opening}"}]
+                                for key, text in BUTTONS.items()]}
+
+
+def send_telegram(cfg, title, message, urgent, photo=None, opening=None):
     text = f"{'🔴' if urgent else '🟢'} {title}\n{message}"
-    a = telegram_call(cfg, "sendMessage", chat_id=cfg["tg_chat"], text=text)
+    keys = buttons(opening) if opening else None
+    if photo and send_photo(cfg, photo, text, keys).get("ok"):
+        return None                         # if the picture fails, the text below still goes out
+    extra = {"reply_markup": keys} if keys else {}
+    a = telegram_call(cfg, "sendMessage", chat_id=cfg["tg_chat"], text=text, **extra)
     moved = a.get("parameters", {}).get("migrate_to_chat_id")
     if moved:                               # Telegram upgraded the group and changed its ID
         cfg["tg_chat"] = moved
         save_config(cfg)
-        a = telegram_call(cfg, "sendMessage", chat_id=moved, text=text)
+        a = telegram_call(cfg, "sendMessage", chat_id=moved, text=text, **extra)
     return None if a.get("ok") else a.get("description", "unknown error")
 
 
-def send_ntfy(cfg, title, message, urgent):
+def send_ntfy(cfg, title, message, urgent, photo=None, opening=None):
     try:
         r = requests.post(cfg.get("server", "https://ntfy.sh"), timeout=10, json={
             "topic": cfg["topic"], "title": title, "message": message,
@@ -483,13 +517,13 @@ def send_ntfy(cfg, title, message, urgent):
     return None
 
 
-def notify(cfg, title, message, urgent=False):
-    """Send text only (never a picture). Telegram first, ntfy if there is no Telegram."""
+def notify(cfg, title, message, urgent=False, photo=None, opening=None):
+    """Telegram first, ntfy as backup. Only Telegram gets the picture and the buttons."""
     ways = [("Telegram", send_telegram)] if cfg.get("tg_chat") else []
     ways.append(("ntfy", send_ntfy))
     for name, send in ways:
         for _ in range(3):
-            error = send(cfg, title, message, urgent)
+            error = send(cfg, title, message, urgent, photo, opening)
             if not error:
                 note_alert(f"{name} OK  {title}")
                 return True
@@ -497,6 +531,15 @@ def notify(cfg, title, message, urgent=False):
         note_alert(f"{name} FAILED ({error})  {title}")
         print(f"  ! {name} alert failed: {error}")
     return False
+
+
+def gate_photo(frame, roi):
+    """A small picture of the gate and a little around it, not the whole camera view."""
+    x, y, w, h = roi
+    top, left = max(0, y - h // 2), max(0, x - w // 6)
+    part = frame[top:y + h + h // 4, left:x + w + w // 6]
+    ok, jpg = cv2.imencode(".jpg", part, [cv2.IMWRITE_JPEG_QUALITY, 85])
+    return jpg.tobytes() if ok else None
 
 
 def note_alert(text):
@@ -528,17 +571,47 @@ def status_text():
     return f"{text}\n{where}"
 
 
+PRESSED = {}            # the last button pressed: which opening, and when to look again
+
+
+def answer_button(cfg, q):
+    """Someone in the family's own group pressed a button under an alert."""
+    m = q.get("message") or {}
+    if m.get("chat", {}).get("id") != cfg["tg_chat"]:
+        return
+    key, _, opening = (q.get("data") or "").partition(":")
+    now_open = STATUS["since"] and str(int(STATUS["since"])) == opening
+    if key not in BUTTONS:
+        return
+    note = "OK" if now_open else f"This alert is old. Gate is {STATUS['gate']}."
+    telegram_call(cfg, "answerCallbackQuery", callback_query_id=q["id"], text=note)
+    telegram_call(cfg, "editMessageReplyMarkup", chat_id=cfg["tg_chat"],
+                  message_id=m.get("message_id"), reply_markup={"inline_keyboard": []})
+    if not now_open:
+        return
+    wait = CLOSING_WAIT if key == "ok" else int(key) * 60
+    PRESSED.update(opening=int(opening), until=time.time() + wait)
+    who = (q.get("from") or {}).get("first_name") or "Someone"
+    text = {"ok": f"👍 {who} is closing the gate. I'll check again in {wait // 60} minutes.",
+            "30": f"⏰ {who} asked for a reminder in 30 minutes if the gate is still open.",
+            "120": f"🔕 {who} said the gate is open on purpose. No reminder for 2 hours."}[key]
+    telegram_call(cfg, "sendMessage", chat_id=cfg["tg_chat"], text=text)
+
+
 def answer_status(cfg):
-    """Reply to /status, but only in the family's own group."""
+    """Reply to /status and to the buttons, but only in the family's own group."""
     offset = 0
     while True:
         a = telegram_call(cfg, "getUpdates", timeout=10, offset=offset,
-                          allowed_updates=["message"])
+                          allowed_updates=["message", "callback_query"])
         if not a.get("ok"):
             time.sleep(20)
             continue
         for u in a.get("result", []):
             offset = u["update_id"] + 1
+            if u.get("callback_query"):
+                answer_button(cfg, u["callback_query"])
+                continue
             m = u.get("message") or {}
             word = (m.get("text") or "").split("@")[0].strip().lower()
             fresh = time.time() - m.get("date", 0) < 120
@@ -784,6 +857,13 @@ def cmd_settings(args):
                     print("  Please type it like 23:30")
     else:
         st["night_from"] = st["night_to"] = ""
+    while True:
+        a = ask("Bedtime check, one message a day (24-hour clock, or 'off')", st["bedtime"] or "off")
+        try:
+            st["bedtime"] = "" if a.lower() == "off" else datetime.strptime(a, "%H:%M").strftime("%H:%M")
+            break
+        except ValueError:
+            print("  Please type it like 22:15, or off")
     DATA.mkdir(exist_ok=True)
     SETTINGS.write_text(json.dumps(st, indent=2))
     print("\nSAVED. Close the watching window and start it again to use this.")
@@ -834,6 +914,8 @@ def cmd_watch(args):
     print(f"Alert when open longer than: {args.st['alert_after_minutes']:g} minutes")
     if args.st["night_from"]:
         print(f"Alert at once between {args.st['night_from']} and {args.st['night_to']}")
+    if args.st["bedtime"]:
+        print(f"Bedtime check: {args.st['bedtime']}")
     if cfg.get("tg_chat"):
         print("Status check: on (send /status in the group)")
         threading.Thread(target=answer_status, args=(cfg,), daemon=True).start()
@@ -862,6 +944,10 @@ def watch_loop(args, cfg, judge, cam):
     now_dt = datetime.now()
     # If started after the daily hour, the first daily message comes tomorrow.
     daily_done = now_dt.date() if now_dt.hour >= DAILY_HOUR else None
+    bedtime = args.st["bedtime"]
+    started_late = bedtime and minutes_past(bedtime, now_dt) < BEDTIME_WINDOW
+    last_bedtime = time.time() if started_late else float("-inf")
+    last_frame = None
 
     def name():
         if door.state is None:
@@ -875,9 +961,12 @@ def watch_loop(args, cfg, judge, cam):
         STATUS.update(beat=now, gate=name(), offline=offline, unclear=unclear,
                       since=opened_at if door.state == "OPEN" else None)
 
-        def tell(title, message, urgent=False):
+        def tell(title, message, urgent=False, show_gate=False):
+            nonlocal last_check
             print(f"{clock}  {title}")
-            notify(cfg, title, message, urgent)
+            photo = gate_photo(last_frame, cfg["roi"]) if show_gate else None
+            notify(cfg, title, message, urgent, photo, int(opened_at) if show_gate else None)
+            last_check = time.time()        # a slow connection is not sleep
 
         # After sleep the video needs a moment to return. That is not a camera fault.
         # A sleeping computer also wakes for a few seconds now and then: stay quiet then.
@@ -901,6 +990,29 @@ def watch_loop(args, cfg, judge, cam):
             tell("Door watcher is running", "Camera is OFFLINE." if offline
                  else "Cannot see the door clearly." if unclear else f"Door is {name()}.")
 
+        if PRESSED and next_reminder:
+            if PRESSED["opening"] == int(opened_at):
+                next_reminder = PRESSED["until"]
+            PRESSED.clear()
+
+        past = minutes_past(bedtime, now_dt) if bedtime else None
+        if bedtime and past < BEDTIME_WINDOW and now - last_bedtime > 43200:
+            # Use only a recent, clear view. Wait a few minutes for one if needed.
+            sure = door.state and not offline and not woke_at and now - last_clear < 20 \
+                and now - last_ok < 20
+            if sure or past >= 5:
+                last_bedtime = now
+                if not sure:
+                    tell("Bedtime check", "I CANNOT see the gate right now. Please check it.", True)
+                elif door.state == "CLOSED":
+                    tell("Bedtime check", "Gate is CLOSED. Good night.")
+                else:
+                    alerted = True
+                    next_reminder = now + REPEAT_OPEN
+                    tell("Bedtime check: gate is still OPEN",
+                         f"Open for {length(now - opened_at)}. Now: {name()}. Please close it.",
+                         True, True)
+
         frame = cam.latest()
         if frame is None:
             video_since = None
@@ -908,7 +1020,7 @@ def watch_loop(args, cfg, judge, cam):
                 offline = True
                 tell("Door camera offline", "The door is NOT being watched right now.", True)
             continue
-        last_ok = now
+        last_ok, last_frame = now, frame
         video_since = video_since or now
         if offline and now - video_since >= ONLINE_FOR:
             offline, last_clear = False, now
@@ -958,10 +1070,10 @@ def watch_loop(args, cfg, judge, cam):
             next_reminder = now + REPEAT_OPEN
             again, alerted = alerted, True
             if now - opened_at < 30:
-                tell(f"Door is {name()}", f"Opened at {clock}", True)
+                tell(f"Door is {name()}", f"Opened at {clock}", True, True)
             else:
                 tell("Door is still OPEN" if again else "Door left OPEN",
-                     f"Open for {length(now - opened_at)}. Now: {name()}. Please close it.", True)
+                     f"Open for {length(now - opened_at)}. Now: {name()}. Please close it.", True, True)
 
 
 def main():
