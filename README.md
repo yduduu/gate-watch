@@ -6,6 +6,10 @@ Gate Watch uses the V380 Pro camera we already had. It works out whether the gat
 
 I built it with an AI assistant (Claude). [How I worked with AI](docs/AI-WORKFLOW.md) explains what I did, what the AI did, and where I had to correct its direction.
 
+![Peewee guarding the gate in the Mac app](docs/images/mac-app.png)
+
+Peewee, our poodle, guards the gate in the [Mac app](mac-app/README.md). The camera pictures in this image are drawn, not real.
+
 ## What it does
 
 - Recognises four gate positions from a few examples you teach it
@@ -18,7 +22,12 @@ I built it with an AI assistant (Claude). [How I worked with AI](docs/AI-WORKFLO
 - Warns if the camera goes offline or the view is unclear
 - Sends a daily "still running" message and answers `/status` in the Telegram group
 - Can warn you when the program, computer or internet stops, using [Healthchecks.io](https://healthchecks.io)
+- Answers `/photo` in the group, with two tap buttons for people who don't type commands
+- Sends its messages in English or Chinese
+- Learns new lighting by itself, but only from moments when it is already sure
+- Can save data by taking one picture every few seconds instead of streaming
 - Runs on Windows and macOS with double-click launchers
+- Has a [Mac app](mac-app/README.md) with a live view, and a read-only page for the family's phones
 
 ## What the family sees
 
@@ -63,9 +72,11 @@ I tested it on one dual-lens V380 camera and a real sliding gate.
 | Left open for 5 minutes | One alert, then one message when it closed |
 | `/status` in the Telegram group | Replied with the correct gate position |
 | Simulated camera formats | 5 of 5 decoded, covering H.264 and H.265 |
+| Live view in the Mac app | Worked with the real camera |
+| Phone page on an iPhone | Opened over Tailscale, with a new picture about every 10 seconds |
 | Platforms used | macOS on Apple silicon, Windows 10 Pro |
 
-This is one evening of real-world testing, not a long-term accuracy study.
+This is two days of real-world testing, not a long-term accuracy study.
 
 ## Getting started
 
@@ -100,6 +111,8 @@ If `admin` is rejected as the username, check the device username in the V380 Pr
 - `door_data/` is in `.gitignore`. Never commit it.
 - Passwords and tokens are never written to the logs.
 - Only connect to cameras you own or have permission to use.
+
+- The phone page stays inside a private Tailscale network and needs a random key in its address. See [how it is protected](mac-app/README.md#the-phone-page).
 
 ## Limits
 

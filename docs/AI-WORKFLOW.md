@@ -1,6 +1,6 @@
 # How I worked with AI on this project
 
-This was a small project to help my family, not a commercial product. It went from an idea to a working system on real hardware in one evening. An AI assistant, Claude, wrote almost all of the code. My job was to decide what to build, test it on the real camera and gate, notice what was wrong, and choose what to do next.
+This was a small project to help my family, not a commercial product. It went from an idea to a working system on real hardware in one evening, and grew an app over the next day. An AI assistant, Claude, wrote almost all of the code. My job was to decide what to build, test it on the real camera and gate, notice what was wrong, and choose what to do next.
 
 ## Who did what
 
@@ -44,6 +44,16 @@ I asked how I could tell from another city whether the program had been closed. 
 
 ### 7. The best machine is the one people are happy to leave on
 The program worked on the family desktop, but that computer is needed for work and gets shut down. A working program still has to fit the people around it, so a small dedicated device is the next step.
+
+### 8. I rejected a design and changed the tool
+I wanted our poodle, Peewee, as the app's character. The AI's own 3D version looked wrong to me, so I asked for another way. I made the pictures in Gemini with prompts Claude wrote, and Claude cut them out and animated them. When the dog looked pasted in and too big, I said so, and the size, shadows and light were redone.
+
+**What I learned:** say exactly what looks wrong, and use each AI for what it does well.
+
+### 9. The obvious cause was not the cause
+The phone page stayed black. The AI first suspected the Mac's firewall, which was in fact blocking it. Changing that wasn't enough. I passed on Safari's exact message, "the server stopped responding". The real cause was our own access rule from the day before, which let devices reach only the camera. We added one narrow rule for the page and kept the rest closed.
+
+**What I learned:** when a connection hangs instead of being refused, check every layer that can drop it silently, including rules you wrote yourself.
 
 ## How I checked the AI's work
 

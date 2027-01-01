@@ -4,6 +4,8 @@ door_data/
 venv/
 .venv/
 __pycache__/
+mac-app/dist/
+mac-app/wheels/
 .pytest_cache/
 .DS_Store
 *.zip

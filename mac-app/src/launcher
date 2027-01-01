@@ -1,0 +1,13 @@
+#!/bin/zsh
+# Starts the Gate Watch app with the Python that already runs the gate program.
+res="${0:A:h:h}/Resources"
+app="${0:A:h:h:h}"
+saved="$HOME/Library/Application Support/Gate Watch/folder.txt"
+for d in "${app:h}" "$(cat "$saved" 2>/dev/null)" "$HOME/gate-watch"; do
+  if [[ -n "$d" && -f "$d/gate_watch.py" && -x "$d/venv/bin/python" ]]; then
+    mkdir -p "${saved:h}" && print -r -- "$d" > "$saved"
+    export PYTHONPATH="$res/lib" PYTHONDONTWRITEBYTECODE=1
+    exec "$d/venv/bin/python" "$res/app.py" "$d" "$app" 2>> "$d/door_data/app_error.txt"
+  fi
+done
+osascript -e 'display alert "Gate Watch" message "The gate-watch folder was not found. Keep this app inside that folder."'

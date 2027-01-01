@@ -1,0 +1,7 @@
+/* phone: the scene fills the width, the photo and today's fence come below it */
+#wait{position:fixed;inset:0;z-index:9;display:grid;place-content:center;gap:10px;text-align:center;background:#1D4463;color:#fff;font-size:20px;padding:24px}#wait small{font-size:14px;opacity:.8;overflow-wrap:anywhere}
+html,body{height:auto}body{display:block;overflow:auto;-webkit-tap-highlight-color:transparent;-webkit-text-size-adjust:100%;touch-action:manipulation}
+#scene{width:392px;height:640px;zoom:var(--fit,1)}#say{top:calc(28px + env(safe-area-inset-top))}
+main{overflow:visible;padding:14px 18px calc(24px + env(safe-area-inset-bottom));display:flex;flex-direction:column}#bar{order:2;margin:18px 0 0;height:40px}#bar .btn{height:40px}
+.mac,#lidrow,#tools,#got,#note,#take{display:none!important}#fence{height:54px}select{height:40px;font-size:16px}
+@media(min-width:760px){body{display:grid;height:100%}main{padding:20px 28px}}

@@ -15,7 +15,8 @@ Later, to improve accuracy (for example at night):
   python gate_watch.py teach wide
 
 The program talks only to the camera on your own Wi-Fi (port 8800) and to the
-alert service. An "open" alert on Telegram includes one picture of the gate. To try it with the Mac's own webcam instead:
+alert service. Telegram gets one picture of the gate with an "open" or "cannot see"
+alert, and when someone in the group sends /photo. To try it with the Mac's own webcam instead:
   python gate_watch.py connect --source 0
 """
 import argparse
@@ -24,6 +25,7 @@ import getpass
 import json
 import os
 import platform
+import re
 import random
 import secrets
 import shutil
@@ -46,12 +48,25 @@ import requests
 DATA = Path(__file__).resolve().parent / "door_data"
 CONFIG = DATA / "config.json"
 SAMPLES = DATA / "samples.npz"
+LEARNED = DATA / "learned.npz"   # lessons the program added by itself as the light changed
 LOG = DATA / "door_log.csv"
 LAST = DATA / "last_login.json"
 SETTINGS = DATA / "settings.json"
 
 SIZE = 96              # the door picture is shrunk to SIZE x SIZE before comparing
 MIN_MATCH = 0.55       # below this, the view looks like nothing it was taught
+PARTS = 12             # for a partly blocked view: split the picture into PARTS x PARTS pieces
+PART_SEEN = 0.5        # a piece unlike anything taught (a car, a person) is ignored
+PARTS_NEEDED = 0.4     # at least this share of the pieces must still be visible
+PARTS_MATCH = 0.6      # and they must match this well
+PARTS_MARGIN = 0.08    # and clearly prefer open or closed
+LEARN_MATCH = 0.62     # learn by itself only from a whole-gate view that matches this well
+LEARN_MARGIN = 0.12    # and is this far from the opposite answer
+LEARN_STEADY = 3       # and has not moved for this many seconds
+LEARN_WINDOW = 1800    # closed and "a little" must be seen within this many seconds
+LEARN_NEW = 0.92       # above this, the light is already known
+LEARN_ALIKE = 0.75     # never learn if open and closed would look this much the same
+LEARN_MAX = 16         # automatic lessons kept; the oldest goes first
 CHECK_EVERY = 0.5      # seconds between checks
 CONFIRM = 4            # same answer this many times in a row before it counts
 OFFLINE_AFTER = 180    # seconds without video before an "offline" alert
@@ -95,11 +110,26 @@ def _aes(key, data, decrypt=False):
     return c.update(data) + c.finalize()
 
 
+TRAFFIC = {"start": time.time(), "bytes": 0, "full": 0, "full_bytes": 0}
+
+
+def note_traffic():
+    """How much video the camera sends, for anyone watching over mobile data or a VPN."""
+    hours = max(time.time() - TRAFFIC["start"], 1) / 3600
+    mb, n = TRAFFIC["bytes"] / 1e6, TRAFFIC["full"]
+    text = f"{mb:.1f} MB in {hours * 60:.0f} min = {mb / hours * 24 / 1000:.1f} GB a day"
+    if n:
+        text += f"; a full picture every {hours * 3600 / n:.1f} s, {TRAFFIC['full_bytes'] / n / 1000:.0f} KB each"
+    (DATA / "traffic.txt").write_text(
+        f"{datetime.now().isoformat(timespec='seconds')}  {text}\n", encoding="utf-8")
+
+
 class V380Capture:
     """Reads a V380 camera like cv2.VideoCapture: isOpened / read / release."""
 
     KEY_FRAMES = (0x00, 0x28)                 # H.264, H.265
     VIDEO = (0x00, 0x01, 0x28, 0x29)
+    GAP = 0.3                                 # 3 pictures a second is plenty for watching the gate
 
     def __init__(self, login):
         self.login, self.sock, self.codec = login, None, None
@@ -127,6 +157,7 @@ class V380Capture:
             if not chunk:
                 raise ConnectionError("camera closed the connection")
             buf += chunk
+            TRAFFIC["bytes"] += len(chunk)
         return bytes(buf)
 
     def _start(self):
@@ -246,6 +277,9 @@ class V380Capture:
             if now == total - 1:
                 full, self.parts = b"".join(self.parts[2:]), None
                 if len(full) > 20:
+                    if kind in self.KEY_FRAMES:
+                        TRAFFIC["full"] += 1
+                        TRAFFIC["full_bytes"] += len(full)
                     return kind, full
 
     def isOpened(self):
@@ -268,8 +302,8 @@ class V380Capture:
                     pictures = self.codec.decode(av.Packet(data))
                 except av.error.FFmpegError:
                     continue
-                # Every frame must be decoded, but 3 pictures a second is plenty.
-                if pictures and time.time() - self.last_picture > 0.3:
+                # Every frame must be decoded, but not every one is needed.
+                if pictures and time.time() - self.last_picture > self.GAP:
                     self.last_picture = time.time()
                     return True, pictures[-1].to_ndarray(format="bgr24")
             self.error = "no usable picture in 20 seconds"
@@ -284,7 +318,8 @@ class V380Capture:
 
 
 # ---------- alert timing ----------
-DEFAULTS = {"alert_after_minutes": 5, "night_from": "", "night_to": "", "bedtime": ""}
+DEFAULTS = {"alert_after_minutes": 5, "night_from": "", "night_to": "", "bedtime": "",
+            "picture_every": 0, "language": "en", "offline_help": ""}
 
 
 def load_settings():
@@ -318,6 +353,110 @@ def length(seconds):
     return f"{m // 60} h {m % 60} min"
 
 
+# ---------- language ----------
+def zh_clock(text):
+    """'9:05 PM' -> '晚上 9:05'"""
+    t, half = text.split()
+    hour = int(t.split(":")[0]) % 12 + (12 if half == "PM" else 0)
+    part = ("凌晨" if hour < 5 else "早上" if hour < 12 else "中午" if hour < 13
+            else "下午" if hour < 19 else "晚上")
+    return f"{part} {t}"
+
+
+def zh_length(text):
+    if text == "less than a minute":
+        return "不到 1 分钟"
+    return re.sub(r" minutes?$| min$", " 分钟", text.replace(" h ", " 小时 "))
+
+
+ZH_GATE = {"CLOSED": "关着", "OPEN A LITTLE": "开了一点", "OPEN WIDE": "开得很大",
+           "OPEN FULLY": "全开", "OPEN": "开着", "not known yet": "还不知道"}
+_G, _C, _L = f"(?P<g>{'|'.join(ZH_GATE)})", r"(?P<c>\d+:\d\d(?::\d\d)? [AP]M)", "(?P<l>[^.)]+?)"
+ZH = [(re.compile(a), b) for a, b in [
+    (rf"Door is {_G} \(watching started\)", "开始看大门了：大门{g}"),
+    (rf"At {_C}\. It was open for {_L}\.", "{c}，开了 {l}"),
+    (rf"At {_C}", "{c}"),
+    (r"Door is CLOSED now", "大门关好了"),
+    (rf"Door is {_G}\.?", "大门{g}"),
+    (rf"Opened at {_C}", "{c} 打开的"),
+    (r"Door left OPEN", "大门没关"),
+    (r"Door is still OPEN", "大门还是没关"),
+    (rf"Open for {_L}\. Now: {_G}\. Please close it\.", "已经开了 {l}，现在{g}。请去关门。"),
+    (r"Bedtime check", "睡前检查"),
+    (r"Bedtime check: gate is still OPEN", "睡前检查：大门还没关"),
+    (r"Gate is CLOSED\. Good night\.", "大门关着。晚安。"),
+    (r"I CANNOT see the gate right now\. Please check it\.", "现在看不清大门，请去看一下。"),
+    (r"This computer was asleep", "看门的电脑刚才睡着了"),
+    (rf"The door was NOT being watched for about {_L}\. Keep this computer awake and plugged in\.",
+     "大约 {l}没有看大门。请看一下大门有没有关。"),
+    (r"Door watcher is running", "看门程序正常运行"),
+    (r"Camera is OFFLINE\.", "但是摄像头断线了。"),
+    (r"Cannot see the door clearly\.?", "看不清大门"),
+    (r"Too dark, blocked, or the camera moved\. Please check the door\.",
+     "可能太暗、被挡住，或摄像头动了。请去看一下大门。"),
+    (r"Can see the door again", "又看得清大门了"),
+    (r"Door camera offline", "大门摄像头断线了"),
+    (r"The door is NOT being watched right now\.", "现在没有在看大门。"),
+    (r"Door camera back online", "大门摄像头恢复了"),
+    (r"Watching the door again\.", "又开始看大门了。"),
+    (r"Door watcher stopped", "看门程序停了"),
+    (r"The camera picture changed\. Run setup again\.", "摄像头画面变了，要重新设置。"),
+    (r"Gate alerts are connected", "大门通知连好了"),
+    (r"Everyone in this group will get them\.", "这个群的人都会收到。"),
+    (r"Door test", "测试"),
+    (r"You will get the door alerts here\.", "大门通知会发到这里。"),
+    (rf"✅ Running\. Gate is {_G}\.", "✅ 正在看门，大门{g}。"),
+    (rf"✅ Running\. Gate is {_G}\. Open for {_L}\.", "🔴 大门{g}，已经开了 {l}。"),
+    (r"⚠️ The program is open but STUCK\. Close it and start it again\.", "⚠️ 程序卡住了，要关掉再打开。"),
+    (r"⚠️ Running, but the camera is OFFLINE\. The gate is NOT being watched\.",
+     "⚠️ 摄像头断线了，现在没有在看大门。"),
+    (rf"❓ Running, but NOT SURE about the gate right now \(for {_L}\)\.", "❓ 现在看不准大门（已经 {l}）。"),
+    (rf"Last sure answer: {_G}\. Send /photo and look yourself\.", "上一次看到：{g}。请按“看大门”自己看一下。"),
+    (r"On: (?P<x>.+)", "电脑：{x}"),
+    (r"⚠️ No fresh picture right now\. The camera may be offline\.", "⚠️ 现在拿不到新照片，摄像头可能断线了。"),
+    (r"⚠️ The picture could not be sent\. Please try again\.", "⚠️ 照片发不出去，请再试一次。"),
+    (rf"📷 {_C}", "📷 {c}"),
+    (r"👍 OK, I'm closing it", "👍 好，我去关"),
+    (r"⏰ Remind me in 30 minutes", "⏰ 30 分钟后再提醒"),
+    (r"🔕 Open on purpose, 2 hours", "🔕 故意开的，2 小时内不提醒"),
+    (r"📷 See the gate", "📷 看大门"),
+    (r"✅ Is it closed\?", "✅ 门关了吗"),
+    (r"Getting a picture…", "正在拍照，请等几秒…"),
+    (r"OK", "好的"),
+    (rf"This alert is old\. Gate is {_G}\.", "这是旧的通知。大门现在{g}。"),
+    (r"👍 (?P<x>.+) is closing the gate\. I'll check again in (?P<n>\d+) minutes\.",
+     "👍 {x} 去关门了。{n} 分钟后我再看一次。"),
+    (r"⏰ (?P<x>.+) asked for a reminder in 30 minutes if the gate is still open\.",
+     "⏰ {x} 说 30 分钟后再提醒。如果那时还没关，我会再通知。"),
+    (r"🔕 (?P<x>.+) said the gate is open on purpose\. No reminder for 2 hours\.",
+     "🔕 {x} 说是故意开的。2 小时内不再提醒。"),
+]]
+
+
+def zh(text):
+    """Chinese for one of this program's own messages. A line it does not know stays English."""
+    lines = []
+    for line in text.split("\n"):
+        for pattern, chinese in ZH:
+            m = pattern.fullmatch(line)
+            if m:
+                d = m.groupdict()
+                if "g" in d:
+                    d["g"] = ZH_GATE[d["g"]]
+                if "c" in d:
+                    d["c"] = zh_clock(d["c"])
+                if "l" in d:
+                    d["l"] = zh_length(d["l"])
+                line = chinese.format(**d)
+                break
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def say(text):
+    return zh(text) if load_settings()["language"] == "zh" else text
+
+
 # ---------- camera ----------
 def open_capture(source):
     if isinstance(source, dict):
@@ -332,10 +471,16 @@ def open_capture(source):
 
 
 class Camera:
-    """Keeps only the newest picture and reconnects by itself."""
+    """Keeps only the newest picture and reconnects by itself.
 
-    def __init__(self, source):
-        self.source = source
+    every = 0: watch the video all the time.
+    every = 10: save data. Connect, take one picture, hang up, and come back 10 seconds
+    later. live() keeps the video running for a moment when something needs a closer look."""
+
+    def __init__(self, source, every=0):
+        self.source, self.every = source, every
+        self.max_age = every * 2 + 20 if every else 5
+        self.live_until, self.wake = 0.0, threading.Event()
         self.frame = None
         self.stamp = 0.0
         self.lock = threading.Lock()
@@ -351,21 +496,31 @@ class Camera:
                         break
                     with self.lock:
                         self.frame, self.stamp = frame, time.time()
+                    if self.every and time.time() >= self.live_until:
+                        break
                 cap.release()
-                wait = 3
+                wait = self.every if self.every and self.fresh(3) else 3
             except CameraRefused as e:
                 print(f"  ! The camera refused the login: {e}. Run connect again.")
                 wait = 300                  # do not hammer the camera with a bad login
             except Exception as e:
                 print("  ! Camera problem, retrying:", type(e).__name__)
                 wait = 10
-            time.sleep(wait)
+            self.wake.wait(wait)
+            self.wake.clear()
 
-    def latest(self, max_age=5):
+    def fresh(self, age):
+        return self.frame is not None and time.time() - self.stamp < age
+
+    def live(self, seconds):
+        """Only matters when saving data: connect now and keep watching for a while."""
+        if self.every:
+            self.live_until = max(self.live_until, time.time() + seconds)
+            self.wake.set()
+
+    def latest(self):
         with self.lock:
-            if self.frame is not None and time.time() - self.stamp < max_age:
-                return self.frame.copy()
-        return None
+            return self.frame.copy() if self.fresh(self.max_age) else None
 
     def wait(self, seconds=25):
         end = time.time() + seconds
@@ -398,6 +553,23 @@ def describe(frame, roi):
     return np.concatenate([_norm(g), _norm(edges)]) / np.sqrt(2)
 
 
+def judge_note(judge):
+    return getattr(judge, "note", "")
+
+
+def split(d):
+    """Cut a described picture into small pieces, each compared on its own."""
+    k = SIZE // PARTS
+    cut = [half.reshape(PARTS, k, PARTS, k).swapaxes(1, 2).reshape(PARTS * PARTS, k * k)
+           for half in (d[:SIZE * SIZE], d[SIZE * SIZE:])]
+    cut = [c - c.mean(1, keepdims=True) for c in cut]
+    return np.hstack([c / (np.linalg.norm(c, axis=1, keepdims=True) + 1e-6)
+                      for c in cut]) / np.sqrt(2)
+
+
+KIND_OF = {"A LITTLE": "little", "WIDE": "wide", "FULLY": "full"}
+
+
 class Judge:
     def __init__(self, s):
         self.closed = np.array(s["closed"])
@@ -407,16 +579,41 @@ class Judge:
         # How alike the taught open and closed pictures are (1.0 = identical).
         self.alike = float((self.closed @ self.opened.T).max())
         self.margin = max(0.02, 0.25 * (1 - self.alike))
+        self.parts = {name: np.array([split(d) for d in group])
+                      for name, group in [("CLOSED", self.closed), *self.sizes.items()]}
+        self.note = ""                      # scores of the second look, for troubleshooting
+        self.parts_size = None              # the opening seen by the last judge_parts()
 
     def judge(self, d):
+        self.parts_size, self.note = None, ""
         c, o = float((self.closed @ d).max()), float((self.opened @ d).max())
         if max(c, o) < MIN_MATCH or abs(c - o) < self.margin:
-            return "UNSURE", c, o
+            return self.judge_parts(d, c >= o), c, o
         return ("CLOSED" if c > o else "OPEN"), c, o
+
+    def judge_parts(self, d, leans_closed=True):
+        """Second look, for when something covers part of the gate: use only what is visible."""
+        now = split(d)
+        like = {name: np.einsum("spf,pf->sp", taught, now) for name, taught in self.parts.items()}
+        seen = np.max([a.max(0) for a in like.values()], axis=0) >= PART_SEEN
+        self.note = f"visible={seen.mean():.2f}"
+        if seen.mean() < PARTS_NEEDED:
+            return "UNSURE"
+        score = {name: float(a[:, seen].mean(1).max()) for name, a in like.items()}
+        closed = score.pop("CLOSED")
+        size = max(score, key=score.get)
+        self.note += f" parts closed={closed:.2f} open={score[size]:.2f} ({size})"
+        if max(closed, score[size]) < PARTS_MATCH or abs(closed - score[size]) < PARTS_MARGIN:
+            return "UNSURE"
+        if closed > score[size]:
+            # Never call it closed from pieces when the whole picture leans towards open.
+            return "CLOSED" if leans_closed else "UNSURE"
+        self.parts_size = size
+        return "OPEN"
 
     def size(self, d):
         """Only meaningful once judge() has said OPEN."""
-        return max(self.sizes, key=lambda name: (self.sizes[name] @ d).max())
+        return self.parts_size or max(self.sizes, key=lambda name: (self.sizes[name] @ d).max())
 
 
 class Tracker:
@@ -458,6 +655,69 @@ def save_samples(s):
     np.savez(SAMPLES, **{k: np.array(s[k]) for k in KINDS})
 
 
+def load_learned():
+    """Automatic lessons, oldest first. Each is one light: closed, little and maybe more."""
+    try:
+        with np.load(LEARNED, allow_pickle=False) as z:
+            lights = {}
+            for key in sorted(z):
+                n, kind = key.split("_")
+                lights.setdefault(n, {})[kind] = z[key]
+            return list(lights.values())
+    except (OSError, ValueError):
+        return []
+
+
+def all_lessons(taught, learned):
+    return {k: list(taught[k]) + [light[k] for light in learned if k in light] for k in KINDS}
+
+
+class SelfTeacher:
+    """Adds lessons as daylight changes, from openings the family makes anyway.
+
+    Learning only the closed gate would make a slightly open gate look closed in that light,
+    so nothing is kept until closed AND a little open were both clearly seen close together."""
+
+    def __init__(self, taught):
+        self.taught, self.learned = taught, load_learned()
+        self.seen = {}                      # kind -> (time, description, picture)
+        self.run = None                     # kind, start and first view of the steady run
+
+    def look(self, now, d, kind, sure, picture):
+        """Returns a new Judge after learning something, otherwise None."""
+        if not sure:
+            self.run = None
+            return None
+        if not self.run or self.run[0] != kind or float(self.run[2] @ d) < 0.95:
+            self.run = (kind, now, d)
+            return None
+        if now - self.run[1] < LEARN_STEADY:
+            return None
+        self.seen[kind] = (now, d, picture)
+        light = {k: v for k, v in self.seen.items() if now - v[0] <= LEARN_WINDOW}
+        if "closed" not in light or "little" not in light:
+            return None
+        lessons = all_lessons(self.taught, self.learned)
+        best = {k: float((np.array(lessons[k]) @ v[1]).max()) for k, v in light.items()}
+        if min(best["closed"], best["little"]) >= LEARN_NEW:
+            return None
+        learned = (self.learned + [{k: v[1] for k, v in light.items()}])[-LEARN_MAX:]
+        judge = Judge(all_lessons(self.taught, learned))
+        self.seen = {}
+        if judge.alike > LEARN_ALIKE:
+            return None
+        self.learned = learned
+        np.savez(LEARNED, **{f"{n:03d}_{k}": v for n, one in enumerate(learned)
+                             for k, v in one.items()})
+        folder, stamp = DATA / "learned", datetime.now().strftime("%Y%m%d-%H%M%S")
+        folder.mkdir(exist_ok=True)
+        for k, v in light.items():          # kept on this computer so a person can check them
+            cv2.imwrite(str(folder / f"{stamp}_{k}.jpg"), v[2])
+        for old in sorted(folder.glob("*.jpg"))[:-LEARN_MAX * 4]:
+            old.unlink()
+        return judge
+
+
 # ---------- phone alerts ----------
 def telegram_call(cfg, method, **data):
     """The bot token is part of the address, so never print the address or raw errors."""
@@ -483,26 +743,34 @@ def send_photo(cfg, photo, text, keys):
 
 BUTTONS = {"ok": "👍 OK, I'm closing it", "30": "⏰ Remind me in 30 minutes",
            "120": "🔕 Open on purpose, 2 hours"}
+ASK = {"photo": "📷 See the gate", "status": "✅ Is it closed?"}
 
 
-def buttons(opening):
-    """Buttons under an alert. They only work for the opening they were sent for."""
-    return {"inline_keyboard": [[{"text": text, "callback_data": f"{key}:{opening}"}]
-                                for key, text in BUTTONS.items()]}
+def buttons(opening=None):
+    """Two buttons under every message. An alert also gets its own, for that opening only."""
+    rows = [[{"text": say(text), "callback_data": f"{key}:{opening}"}]
+            for key, text in BUTTONS.items()] if opening else []
+    return {"inline_keyboard": rows + [[{"text": say(text), "callback_data": f"{key}:"}
+                                        for key, text in ASK.items()]]}
+
+
+def reply(cfg, text):
+    """One message in the family's group, in their language, with the two buttons."""
+    return telegram_call(cfg, "sendMessage", chat_id=cfg["tg_chat"], text=say(text),
+                         reply_markup=buttons())
 
 
 def send_telegram(cfg, title, message, urgent, photo=None, opening=None):
     text = f"{'🔴' if urgent else '🟢'} {title}\n{message}"
-    keys = buttons(opening) if opening else None
+    keys = buttons(opening)
     if photo and send_photo(cfg, photo, text, keys).get("ok"):
         return None                         # if the picture fails, the text below still goes out
-    extra = {"reply_markup": keys} if keys else {}
-    a = telegram_call(cfg, "sendMessage", chat_id=cfg["tg_chat"], text=text, **extra)
+    a = telegram_call(cfg, "sendMessage", chat_id=cfg["tg_chat"], text=text, reply_markup=keys)
     moved = a.get("parameters", {}).get("migrate_to_chat_id")
     if moved:                               # Telegram upgraded the group and changed its ID
         cfg["tg_chat"] = moved
         save_config(cfg)
-        a = telegram_call(cfg, "sendMessage", chat_id=moved, text=text, **extra)
+        a = telegram_call(cfg, "sendMessage", chat_id=moved, text=text, reply_markup=keys)
     return None if a.get("ok") else a.get("description", "unknown error")
 
 
@@ -523,7 +791,7 @@ def notify(cfg, title, message, urgent=False, photo=None, opening=None):
     ways.append(("ntfy", send_ntfy))
     for name, send in ways:
         for _ in range(3):
-            error = send(cfg, title, message, urgent, photo, opening)
+            error = send(cfg, say(title), say(message), urgent, photo, opening)
             if not error:
                 note_alert(f"{name} OK  {title}")
                 return True
@@ -548,7 +816,9 @@ def note_alert(text):
 
 
 # ---------- "is it still running?" ----------
-STATUS = {"beat": 0.0, "gate": "not known yet", "since": None, "offline": False, "unclear": False}
+STATUS = {"beat": 0.0, "gate": "not known yet", "since": None, "offline": False, "unclear": False,
+          "seen": 0.0, "answer": ""}
+STALE_AFTER = 10       # seconds without a sure answer before /status admits it
 STUCK_AFTER = 90       # seconds without a check before the program counts as stuck
 PING_EVERY = 300       # seconds between "I am alive" signals
 
@@ -557,20 +827,54 @@ def healthy():
     return time.time() - STATUS["beat"] < STUCK_AFTER
 
 
+LATEST = {"frame": None, "time": 0.0, "live": None, "camera": None}
+
+
+def send_latest_photo(cfg):
+    """Answer /photo with the gate as it looks right now."""
+    asked = time.time()
+    if LATEST["live"]:                      # saving data: fetch a new picture for this
+        LATEST["live"](8)
+        while LATEST["time"] < asked and time.time() - asked < 20:
+            time.sleep(0.5)
+    if LATEST["frame"] is None or asked - LATEST["time"] > 15:
+        reply(cfg, "⚠️ No fresh picture right now. The camera may be offline.\n" + status_text())
+        return
+    clock = datetime.fromtimestamp(LATEST["time"]).strftime("%I:%M:%S %p").lstrip("0")
+    a = send_photo(cfg, gate_photo(LATEST["frame"], cfg["roi"]),
+                   say(f"📷 {clock}\n{status_text()}"), buttons())
+    if not a.get("ok"):
+        reply(cfg, "⚠️ The picture could not be sent. Please try again.")
+
+
+def keep_view(cfg):
+    """Keep the gate picture and scores behind the last reply, only on this computer."""
+    if LATEST["frame"] is None:
+        return
+    x, y, w, h = cfg["roi"]
+    cv2.imwrite(str(DATA / "last_view.png"), LATEST["frame"][y:y + h, x:x + w])
+    (DATA / "last_view.txt").write_text(
+        f"{datetime.now().isoformat(timespec='seconds')}  {STATUS['answer']}\n", encoding="utf-8")
+
+
 def status_text():
     where = f"On: {platform.node() or 'this computer'}"
     if not healthy():
         return f"⚠️ The program is open but STUCK. Close it and start it again.\n{where}"
     if STATUS["offline"]:
         return f"⚠️ Running, but the camera is OFFLINE. The gate is NOT being watched.\n{where}"
+    unsure = time.time() - STATUS["seen"]
+    if unsure > STALE_AFTER:
+        return (f"❓ Running, but NOT SURE about the gate right now (for {length(unsure)}).\n"
+                f"Last sure answer: {STATUS['gate']}. Send /photo and look yourself.\n{where}")
     text = f"✅ Running. Gate is {STATUS['gate']}."
     if STATUS["since"]:
         text += f" Open for {length(time.time() - STATUS['since'])}."
-    if STATUS["unclear"]:
-        text += "\n⚠️ The camera cannot see the gate clearly right now."
     return f"{text}\n{where}"
 
 
+ASKED = {}              # when each of the two buttons was last answered
+ASK_AGAIN = 5           # seconds in which a second press of the same button is ignored
 PRESSED = {}            # the last button pressed: which opening, and when to look again
 
 
@@ -580,13 +884,25 @@ def answer_button(cfg, q):
     if m.get("chat", {}).get("id") != cfg["tg_chat"]:
         return
     key, _, opening = (q.get("data") or "").partition(":")
+    if key in ASK:
+        telegram_call(cfg, "answerCallbackQuery", callback_query_id=q["id"],
+                      text=say("Getting a picture…" if key == "photo" else "OK"))
+        if time.time() - ASKED.get(key, 0) < ASK_AGAIN:
+            return
+        keep_view(cfg)
+        if key == "photo":
+            send_latest_photo(cfg)
+        else:
+            reply(cfg, status_text())
+        ASKED[key] = time.time()
+        return
     now_open = STATUS["since"] and str(int(STATUS["since"])) == opening
     if key not in BUTTONS:
         return
     note = "OK" if now_open else f"This alert is old. Gate is {STATUS['gate']}."
-    telegram_call(cfg, "answerCallbackQuery", callback_query_id=q["id"], text=note)
+    telegram_call(cfg, "answerCallbackQuery", callback_query_id=q["id"], text=say(note))
     telegram_call(cfg, "editMessageReplyMarkup", chat_id=cfg["tg_chat"],
-                  message_id=m.get("message_id"), reply_markup={"inline_keyboard": []})
+                  message_id=m.get("message_id"), reply_markup=buttons())
     if not now_open:
         return
     wait = CLOSING_WAIT if key == "ok" else int(key) * 60
@@ -595,11 +911,11 @@ def answer_button(cfg, q):
     text = {"ok": f"👍 {who} is closing the gate. I'll check again in {wait // 60} minutes.",
             "30": f"⏰ {who} asked for a reminder in 30 minutes if the gate is still open.",
             "120": f"🔕 {who} said the gate is open on purpose. No reminder for 2 hours."}[key]
-    telegram_call(cfg, "sendMessage", chat_id=cfg["tg_chat"], text=text)
+    reply(cfg, text)
 
 
 def answer_status(cfg):
-    """Reply to /status and to the buttons, but only in the family's own group."""
+    """Reply to /status, /photo and the buttons, but only in the family's own group."""
     offset = 0
     while True:
         a = telegram_call(cfg, "getUpdates", timeout=10, offset=offset,
@@ -615,8 +931,14 @@ def answer_status(cfg):
             m = u.get("message") or {}
             word = (m.get("text") or "").split("@")[0].strip().lower()
             fresh = time.time() - m.get("date", 0) < 120
-            if word == "/status" and fresh and m.get("chat", {}).get("id") == cfg["tg_chat"]:
-                telegram_call(cfg, "sendMessage", chat_id=cfg["tg_chat"], text=status_text())
+            if not fresh or m.get("chat", {}).get("id") != cfg["tg_chat"]:
+                continue
+            if word in ("/status", "/photo"):
+                keep_view(cfg)
+            if word == "/status":
+                reply(cfg, status_text())
+            elif word == "/photo":
+                send_latest_photo(cfg)
 
 
 def ping(url):
@@ -749,6 +1071,7 @@ def cmd_setup(args):
     s = {k: [] for k in KINDS}
     teach_positions(cam, roi, s)
     save_samples(s)
+    LEARNED.unlink(missing_ok=True)         # a new box makes the old automatic lessons wrong
     cfg.update(roi=roi, frame=[frame.shape[1], frame.shape[0]])
     save_config(cfg)
     alike = Judge(s).alike
@@ -864,6 +1187,13 @@ def cmd_settings(args):
             break
         except ValueError:
             print("  Please type it like 22:15, or off")
+    while True:
+        a = ask("Save data: one picture every how many seconds? (0 = watch the video all the time)",
+                f"{st['picture_every']:g}")
+        if a.isdigit() and (a == "0" or 5 <= int(a) <= 60):
+            st["picture_every"] = int(a)
+            break
+        print("  Please type 0, or a number from 5 to 60")
     DATA.mkdir(exist_ok=True)
     SETTINGS.write_text(json.dumps(st, indent=2))
     print("\nSAVED. Close the watching window and start it again to use this.")
@@ -906,9 +1236,13 @@ def cmd_watch(args):
         sys.exit("Run setup first.")
     lock = only_one_watcher()  # noqa: F841 - held until the program ends
     stay_awake()
-    cam = Camera(cfg["source"])
-    print("Alerts go to:", "Telegram (ntfy as backup)" if cfg.get("tg_chat") else "ntfy")
     args.st = load_settings()
+    every = args.st["picture_every"]
+    cam = Camera(cfg["source"], every)
+    LATEST["live"], LATEST["camera"] = cam.live if every else None, cam
+    if every:
+        print(f"Saving data: one picture every {every:g} seconds")
+    print("Alerts go to:", "Telegram (ntfy as backup)" if cfg.get("tg_chat") else "ntfy")
     if args.remind is not None:
         args.st["alert_after_minutes"] = args.remind
     print(f"Alert when open longer than: {args.st['alert_after_minutes']:g} minutes")
@@ -917,7 +1251,7 @@ def cmd_watch(args):
     if args.st["bedtime"]:
         print(f"Bedtime check: {args.st['bedtime']}")
     if cfg.get("tg_chat"):
-        print("Status check: on (send /status in the group)")
+        print("Status check: on (send /status or /photo in the group)")
         threading.Thread(target=answer_status, args=(cfg,), daemon=True).start()
     print("Stop alert:", "on" if cfg.get("hc_url") else "off")
     STATUS["beat"] = time.time()
@@ -926,13 +1260,14 @@ def cmd_watch(args):
     print("Watching the door. Press Ctrl+C to stop.")
     while True:
         try:
-            watch_loop(args, cfg, Judge(s), cam)
+            teacher = SelfTeacher(s)
+            watch_loop(args, cfg, Judge(all_lessons(s, teacher.learned)), cam, teacher)
         except Exception as e:              # keep running day and night
             print("  ! Problem, starting again in 10 seconds:", e)
             time.sleep(10)
 
 
-def watch_loop(args, cfg, judge, cam):
+def watch_loop(args, cfg, judge, cam, teacher=None):
     door, size = Tracker(), Tracker()
     last_ok = last_clear = last_check = time.time()
     offline = unclear = False
@@ -947,7 +1282,10 @@ def watch_loop(args, cfg, judge, cam):
     bedtime = args.st["bedtime"]
     started_late = bedtime and minutes_past(bedtime, now_dt) < BEDTIME_WINDOW
     last_bedtime = time.time() if started_late else float("-inf")
-    last_frame = None
+    last_frame = last_stamp = None
+    next_look = next_unsure_look = 0        # when a closer look may be taken again
+    cam_live = getattr(cam, "live", lambda seconds: None)
+    last_traffic = time.time()
 
     def name():
         if door.state is None:
@@ -958,14 +1296,14 @@ def watch_loop(args, cfg, judge, cam):
         time.sleep(CHECK_EVERY)
         now, now_dt = time.time(), datetime.now()
         clock = now_dt.strftime("%I:%M %p").lstrip("0")
-        STATUS.update(beat=now, gate=name(), offline=offline, unclear=unclear,
+        STATUS.update(beat=now, gate=name(), offline=offline, unclear=unclear, seen=last_clear,
                       since=opened_at if door.state == "OPEN" else None)
 
-        def tell(title, message, urgent=False, show_gate=False):
+        def tell(title, message, urgent=False, show_gate=False, ask=True):
             nonlocal last_check
             print(f"{clock}  {title}")
             photo = gate_photo(last_frame, cfg["roi"]) if show_gate else None
-            notify(cfg, title, message, urgent, photo, int(opened_at) if show_gate else None)
+            notify(cfg, title, message, urgent, photo, int(opened_at) if show_gate and ask else None)
             last_check = time.time()        # a slow connection is not sleep
 
         # After sleep the video needs a moment to return. That is not a camera fault.
@@ -982,13 +1320,17 @@ def watch_loop(args, cfg, judge, cam):
                 last_sleep_note = now
                 tell("This computer was asleep",
                      f"The door was NOT being watched for about {length(woke_at - slept_from)}. "
-                     "Keep the lid open and the charger in.", True)
+                     "Keep this computer awake and plugged in.", True)
             slept_from = woke_at = None
 
         if now_dt.hour >= DAILY_HOUR and daily_done != now_dt.date():
             daily_done = now_dt.date()
             tell("Door watcher is running", "Camera is OFFLINE." if offline
                  else "Cannot see the door clearly." if unclear else f"Door is {name()}.")
+
+        if now - last_traffic >= 60:
+            last_traffic = now
+            note_traffic()
 
         if PRESSED and next_reminder:
             if PRESSED["opening"] == int(opened_at):
@@ -1018,9 +1360,13 @@ def watch_loop(args, cfg, judge, cam):
             video_since = None
             if not offline and now - last_ok > OFFLINE_AFTER:
                 offline = True
-                tell("Door camera offline", "The door is NOT being watched right now.", True)
+                tell("Door camera offline", "\n".join(filter(None, [
+                    "The door is NOT being watched right now.", args.st["offline_help"]])), True)
             continue
         last_ok, last_frame = now, frame
+        stamp = getattr(cam, "stamp", now)
+        new_picture, last_stamp = stamp != last_stamp, stamp
+        LATEST.update(frame=frame, time=stamp)
         video_since = video_since or now
         if offline and now - video_since >= ONLINE_FOR:
             offline, last_clear = False, now
@@ -1029,21 +1375,39 @@ def watch_loop(args, cfg, judge, cam):
             notify(cfg, "Door watcher stopped", "The camera picture changed. Run setup again.", True)
             sys.exit("The camera's picture size changed. Run setup again.")
 
-        d = describe(frame, cfg["roi"])
-        answer, c, o = judge.judge(d)
+        if new_picture:                     # never count the same picture twice
+            d = describe(frame, cfg["roi"])
+            answer, c, o = judge.judge(d)
+            if answer == "UNSURE" and now >= next_unsure_look:
+                next_unsure_look, _ = now + 300, cam_live(10)
+            elif answer != "UNSURE" and now >= next_look and (
+                    answer != door.state or (answer == "OPEN" and not size.state)):
+                next_look, _ = now + 30, cam_live(20)
+        STATUS["answer"] = f"{answer} closed={c:.2f} open={o:.2f} {judge_note(judge)}".strip()
         if args.debug:
             print(f"{clock}  {answer:7} closed={c:.2f} open={o:.2f}")
+        if teacher and new_picture:
+            x, y, w, h = cfg["roi"]
+            sure = (answer != "UNSURE" and not judge.note and max(c, o) >= LEARN_MATCH
+                    and abs(c - o) >= LEARN_MARGIN)
+            kind = "closed" if answer == "CLOSED" else KIND_OF[judge.size(d)]
+            better = teacher.look(now, d, kind, sure, frame[y:y + h, x:x + w])
+            if better:
+                judge = better
+                print(f"{clock}  (learned how the gate looks in this light)")
+                note_alert(f"learned a new light ({len(teacher.learned)} kept)")
         if answer == "UNSURE":
             if not unclear and now - last_clear > UNCLEAR_AFTER:
                 unclear = True
                 tell("Cannot see the door clearly",
-                     "Too dark, blocked, or the camera moved. Please check the door.", True)
+                     "Too dark, blocked, or the camera moved. Please check the door.",
+                     True, True, ask=False)
         else:
             last_clear = now
 
         first = door.state is None
-        changed = door.update(answer)
-        resized = size.update(judge.size(d)) if answer == "OPEN" else None
+        changed = door.update(answer) if new_picture else None
+        resized = size.update(judge.size(d)) if answer == "OPEN" and new_picture else None
         if changed == "CLOSED":
             size, next_reminder = Tracker(), None
         elif changed == "OPEN":
